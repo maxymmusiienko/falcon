@@ -1,78 +1,115 @@
+use num_bigint::BigInt;
+use num_traits::{FromPrimitive, One};
 use crate::crypto::crypto_utils::CryptoUtil;
 use crate::math::fft::FFTUtil;
 use crate::math::polynomial::Polynomial;
+use crate::math::polynomial_int::IntPolynomial;
 use crate::utils::config::FalconDegree;
+
+/// Number of leading bits that f64 represents exactly
+const FLOAT_BITS: u64 = 53;
+/// How many bits of the quotient k are removed from (F, G) per reduction step
+const QUOTIENT_BITS: u64 = 30;
+/// Keys that reduce properly need at most a few hundred steps even for n = 1024
+const MAX_REDUCE_STEPS: usize = 1000;
+
 //todo wrap this in util struct
+#[derive(Debug)]
 pub(crate) struct NtruSolved {
-    pub(crate) F : Polynomial,
-    pub(crate) G : Polynomial,
+    pub(crate) F : IntPolynomial,
+    pub(crate) G : IntPolynomial,
 }
 
 impl NtruSolved {
-    pub(crate) fn new(F : Polynomial, G : Polynomial) -> Self {
+    pub(crate) fn new(F : IntPolynomial, G : IntPolynomial) -> Self {
         NtruSolved {F,G}
     }
 }
 
-pub(crate) fn ntru_solve(f : Polynomial, g : Polynomial, n : u32) -> Option<NtruSolved> {
+/// Finds short (F, G) such that f*G - g*F = q mod x^n + 1.
+///
+/// Returns `None` if this (f, g) can't be used, the caller should sample a new pair:
+/// - N(f) and N(g) are not coprime, or
+/// - the reduction stalls, because f*adj(f) + g*adj(g) is too ill-conditioned for f64.
+pub(crate) fn ntru_solve(f : IntPolynomial, g : IntPolynomial, n : u32) -> Option<NtruSolved> {
     if n == 1 {
-        let f_z = f.coefficients[0] as i64;
-        let g_z = g.coefficients[0] as i64;
-        let egcd_res = CryptoUtil::egcd(f_z, g_z);
-        let gcd = egcd_res.0;
-        if gcd != 1 {
+        let (gcd, u, v) = CryptoUtil::egcd(&f.coefficients[0], &g.coefficients[0]);
+        if !gcd.is_one() {
             return None;
         }
-        let q = FalconDegree::q as i64;
-        let F = Polynomial::new(vec![(-egcd_res.2 * q) as f64]);
-        let G = Polynomial::new(vec![(egcd_res.1 * q) as f64]);
-        let ntru_solved = NtruSolved::new(F, G);
-        Some(ntru_solved)
+        let q = BigInt::from(FalconDegree::q as i64);
+        let F = IntPolynomial::new(vec![-v * &q]);
+        let G = IntPolynomial::new(vec![u * &q]);
+        Some(NtruSolved::new(F, G))
     } else {
-        let f_prime = f.field_norm();
-        let g_prime = g.field_norm();
-        let ntru_solved = ntru_solve(f_prime, g_prime, n / 2);
-        if let Some(solved) = ntru_solved {
-            let f_prime_sq: Polynomial = solved.F.get_polynomial_in_square();
-            let g_prime_sq: Polynomial = solved.G.get_polynomial_in_square();
-            let f_adj: Polynomial = f.get_polynomial_adjoint();
-            let g_adj: Polynomial = g.get_polynomial_adjoint();
-            let mut F = FFTUtil::multiply_two_polynomials(&f_prime_sq, &g_adj);
-            let mut G = FFTUtil::multiply_two_polynomials(&g_prime_sq, &f_adj);
-            reduce(&f, &g, &mut F, &mut G);
-            Some(NtruSolved::new(F, G))
-        } else {
+        let solved = ntru_solve(f.field_norm(), g.field_norm(), n / 2)?;
+        let mut F = solved.F.get_polynomial_in_square().multiply(&g.get_polynomial_adjoint());
+        let mut G = solved.G.get_polynomial_in_square().multiply(&f.get_polynomial_adjoint());
+        if !reduce(&f, &g, &mut F, &mut G) {
             return None;
         }
+        Some(NtruSolved::new(F, G))
     }
 }
 
-fn reduce(f: &Polynomial, g: &Polynomial, F: &mut Polynomial, G: &mut Polynomial) {
-    let f_adj = f.get_hermitian_adjoint();
-    let g_adj = g.get_hermitian_adjoint();
+/// Babai reduction: subtracts k*(f, g) from (F, G), where
+/// k = round((F*adj(f) + G*adj(g)) / (f*adj(f) + g*adj(g))).
+///
+/// Only the leading bits of the inputs go through the floating-point FFT, so k is
+/// approximate. The subtraction is exact, therefore an imprecise k can never break
+/// the NTRU equation, it only makes the reduction slower.
+///
+/// Returns false if the reduction doesn't converge.
+fn reduce(f: &IntPolynomial, g: &IntPolynomial, F: &mut IntPolynomial, G: &mut IntPolynomial) -> bool {
+    let fg_bits = f.max_bits().max(g.max_bits()).max(FLOAT_BITS);
+    let f_top = f.to_float_scaled(fg_bits - FLOAT_BITS);
+    let g_top = g.to_float_scaled(fg_bits - FLOAT_BITS);
+    let f_adj = f_top.get_hermitian_adjoint();
+    let g_adj = g_top.get_hermitian_adjoint();
 
-    let ff = FFTUtil::multiply_two_polynomials(f, &f_adj);
-    let gg = FFTUtil::multiply_two_polynomials(g, &g_adj);
+    let ff = FFTUtil::multiply_two_polynomials(&f_top, &f_adj);
+    let gg = FFTUtil::multiply_two_polynomials(&g_top, &g_adj);
     let denom = ff.add_new(&gg);
 
-    loop {
-        let F_f = FFTUtil::multiply_two_polynomials(F, &f_adj);
-        let G_g = FFTUtil::multiply_two_polynomials(G, &g_adj);
-        let num = F_f.add_new(&G_g);
-
-        let mut k = FFTUtil::divide_two_polynomials(&num, &denom);
-        k.round_coefficients();
-
-        if k.is_zero() {
-            break;
+    for _ in 0..MAX_REDUCE_STEPS {
+        let FG_bits = F.max_bits().max(G.max_bits()).max(FLOAT_BITS);
+        if FG_bits < fg_bits {
+            return true;
         }
 
-        let k_f = FFTUtil::multiply_two_polynomials(&k, f);
-        let k_g = FFTUtil::multiply_two_polynomials(&k, g);
+        let F_top = F.to_float_scaled(FG_bits - FLOAT_BITS);
+        let G_top = G.to_float_scaled(FG_bits - FLOAT_BITS);
+        let F_f = FFTUtil::multiply_two_polynomials(&F_top, &f_adj);
+        let G_g = FFTUtil::multiply_two_polynomials(&G_top, &g_adj);
+        let quotient = FFTUtil::divide_two_polynomials(&F_f.add_new(&G_g), &denom);
 
-        F.sub(&k_f);
-        G.sub(&k_g);
+        // The real quotient is quotient * 2^scale. Part of the scale is applied before
+        // rounding, otherwise k could round to 0 while (F, G) is still large.
+        let scale = FG_bits - fg_bits;
+        let k_scale = scale.min(QUOTIENT_BITS);
+        let Some(k) = round_quotient(&quotient.mul_by_scalar((1u64 << k_scale) as f64)) else {
+            return false;
+        };
+
+        if k.max_bits() == 0 {
+            return true;
+        }
+
+        F.sub_shifted(&k.multiply(f), scale - k_scale);
+        G.sub_shifted(&k.multiply(g), scale - k_scale);
     }
+    false
+}
+
+/// Rounds to the nearest integers, with halves (up to FFT noise) going towards zero.
+/// With f64::round a quotient of 0.5 gives k = 1, then -0.5 gives k = -1, and so on forever.
+/// Returns None if there is a non-finite coefficient.
+fn round_quotient(quotient: &Polynomial) -> Option<IntPolynomial> {
+    let coefs: Option<Vec<BigInt>> = quotient.coefficients
+        .iter()
+        .map(|&c| BigInt::from_f64(c.signum() * (c.abs() - 0.5 - 1e-6).ceil().max(0.0)))
+        .collect();
+    coefs.map(IntPolynomial::new)
 }
 
 #[cfg(test)]
@@ -82,59 +119,76 @@ mod tests {
 
     use super::*;
 
-    /// Verifies that the solved polynomial pair `(F, G)` satisfies the NTRU equation:
+    /// Verifies exactly that the solved polynomial pair `(F, G)` satisfies the NTRU equation:
     /// $$f \cdot G - g \cdot F \equiv q \pmod{x^n + 1}$$
-    ///
-    /// Specifically checks that the constant term equals `q` (after rounding floating-point
-    /// FFT noise) and all higher-degree coefficients $x^1, \dots, x^{n-1}$ vanish within
-    /// a small numerical tolerance (`1e-3`).
-    fn verify_ntru_equation(f: &Polynomial, g: &Polynomial, solved: &NtruSolved, q: f64) {
-        let f_g = FFTUtil::multiply_two_polynomials(f, &solved.G);
-        let g_f = FFTUtil::multiply_two_polynomials(g, &solved.F);
+    fn verify_ntru_equation(f: &IntPolynomial, g: &IntPolynomial, solved: &NtruSolved) {
+        let mut diff = f.multiply(&solved.G);
+        diff.sub_shifted(&g.multiply(&solved.F), 0);
 
-        let mut diff = f_g;
-        diff.sub(&g_f);
+        let mut expected = vec![0; f.coefficients.len()];
+        expected[0] = FalconDegree::q as i64;
+        assert_eq!(diff, IntPolynomial::from_i64(&expected), "f*G - g*F must be equal to q");
+    }
 
-        // Constant term must equal the Falcon modulus q
-        let c0 = diff.coefficients[0].round();
-        assert_eq!(
-            c0, q,
-            "Constant term mismatch: expected {}, got {} (check signs in egcd or adjoints)",
-            q, c0
-        );
+    fn solve_and_verify(f: &[i64], g: &[i64]) -> NtruSolved {
+        let (f, g) = (IntPolynomial::from_i64(f), IntPolynomial::from_i64(g));
+        let n = f.coefficients.len() as u32;
+        let solved = ntru_solve(f.clone(), g.clone(), n).expect("ntru_solve must find a solution");
+        verify_ntru_equation(&f, &g, &solved);
+        solved
+    }
 
-        // All remaining coefficients (x^1 ... x^(n-1)) must be zero
-        for (i, &coef) in diff.coefficients.iter().enumerate().skip(1) {
-            assert!(
-                coef.abs() < 1e-3,
-                "Non-zero coefficient at x^{}: {} (expected 0.0)",
-                i,
-                coef
-            );
+    /// Deterministic Xorshift64 PRNG with Box-Muller, to avoid external crates.
+    struct TestRng(u64);
+
+    impl TestRng {
+        fn uniform(&mut self) -> f64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            ((self.0 >> 11) as f64 + 0.5) / (1u64 << 53) as f64
         }
+
+        /// Rounded Gaussian with Falcon's standard deviation 1.17 * sqrt(q / 2n)
+        fn short_polynomial(&mut self, n: usize) -> IntPolynomial {
+            let sigma = 1.17 * (FalconDegree::q as i64 as f64 / (2 * n) as f64).sqrt();
+            let coefs: Vec<i64> = (0..n)
+                .map(|_| {
+                    let radius = (-2.0 * self.uniform().ln()).sqrt();
+                    let angle = std::f64::consts::TAU * self.uniform();
+                    (radius * angle.cos() * sigma).round() as i64
+                })
+                .collect();
+            IntPolynomial::from_i64(&coefs)
+        }
+    }
+
+    /// Solves `keys` random Falcon-sized pairs, resampling on `None` as key generation does.
+    fn check_random_keys(n: usize, keys: usize) {
+        let mut rng = TestRng(0x5EED_FA1C_0128_0001 ^ n as u64);
+        let mut solved_keys = 0;
+        for _ in 0..20 * keys {
+            let (f, g) = (rng.short_polynomial(n), rng.short_polynomial(n));
+            if let Some(solved) = ntru_solve(f.clone(), g.clone(), n as u32) {
+                verify_ntru_equation(&f, &g, &solved);
+                // Without the reduction F and G have thousands of bits
+                let bits = solved.F.max_bits().max(solved.G.max_bits());
+                assert!(bits <= 12, "F, G are not reduced for n = {n}: {bits} bits");
+                solved_keys += 1;
+                if solved_keys == keys {
+                    return;
+                }
+            }
+        }
+        panic!("only {solved_keys} of {keys} keys were solved for n = {n}");
     }
 
     /// Tests the base case ($n = 1$) of [`ntru_solve`] over $\mathbb{Z}$,
     /// validating Bézout coefficient signs and scaling by $q$.
     #[test]
     fn test_ntru_solve_n1() {
-        let f_coefs = vec![3.0];
-        let g_coefs = vec![5.0];
-        let q = (FalconDegree::q as i64) as f64;
-
-        let solved = ntru_solve(
-            Polynomial::new(f_coefs.clone()),
-            Polynomial::new(g_coefs.clone()),
-            1,
-        )
-            .expect("ntru_solve must return Some for coprime f and g");
-
-        verify_ntru_equation(
-            &Polynomial::new(f_coefs),
-            &Polynomial::new(g_coefs),
-            &solved,
-            q,
-        );
+        solve_and_verify(&[3], &[5]);
+        solve_and_verify(&[3], &[-1]);
     }
 
     /// Tests recursive field-norm projection, lifting, and Babai reduction
@@ -143,75 +197,24 @@ mod tests {
     /// Also asserts that [`reduce`] keeps the infinity norm of `(F, G)` bounded.
     #[test]
     fn test_ntru_solve_n4() {
-        let f_coefs = vec![2.0, -1.0, 1.0, 0.0];
-        let g_coefs = vec![1.0, 1.0, -1.0, 2.0];
-        let q = (FalconDegree::q as i64) as f64;
-
-        let solved = ntru_solve(
-            Polynomial::new(f_coefs.clone()),
-            Polynomial::new(g_coefs.clone()),
-            4,
-        )
-            .expect("ntru_solve must find a valid solution for n = 4");
-
-        verify_ntru_equation(
-            &Polynomial::new(f_coefs),
-            &Polynomial::new(g_coefs),
-            &solved,
-            q,
-        );
-
-        // Ensure Babai reduction kept the coefficients reasonably small
-        let max_f = solved
-            .F
-            .coefficients
-            .iter()
-            .map(|c| c.abs())
-            .fold(0.0_f64, f64::max);
-        let max_g = solved
-            .G
-            .coefficients
-            .iter()
-            .map(|c| c.abs())
-            .fold(0.0_f64, f64::max);
-
-        assert!(
-            max_f < 100_000.0 && max_g < 100_000.0,
-            "Coefficients of F or G are too large (max_F = {}, max_G = {}); check reduce()",
-            max_f,
-            max_g
-        );
+        let solved = solve_and_verify(&[2, -1, 1, 0], &[1, 1, -1, 2]);
+        // |coef| < 2^16
+        assert!(solved.F.max_bits() <= 16 && solved.G.max_bits() <= 16, "check reduce(): {solved:?}");
     }
 
     /// Tests deeper recursion ($n = 8 \to 4 \to 2 \to 1$) in $\mathbb{Z}[x]/(x^8 + 1)$
     /// to ensure multi-level lifting and reduction remain numerically stable.
     #[test]
     fn test_ntru_solve_n8() {
-        let f_coefs = vec![1.0, 2.0, -1.0, 0.0, 1.0, -2.0, 0.0, 1.0];
-        let g_coefs = vec![2.0, -1.0, 0.0, 1.0, -1.0, 1.0, 2.0, -1.0];
-        let q = (FalconDegree::q as i64) as f64;
-
-        let solved = ntru_solve(
-            Polynomial::new(f_coefs.clone()),
-            Polynomial::new(g_coefs.clone()),
-            8,
-        )
-            .expect("ntru_solve must find a valid solution for n = 8");
-
-        verify_ntru_equation(
-            &Polynomial::new(f_coefs),
-            &Polynomial::new(g_coefs),
-            &solved,
-            q,
-        );
+        solve_and_verify(&[1, 2, -1, 0, 1, -2, 0, 1], &[2, -1, 0, 1, -1, 1, 2, -1]);
     }
 
     /// Verifies that [`ntru_solve`] gracefully aborts and returns `None` when
     /// $f$ and $g$ share a common factor, resulting in $\gcd(N(f), N(g)) \neq 1$.
     #[test]
     fn test_ntru_solve_no_solution() {
-        let f = Polynomial::new(vec![2.0, 4.0, -2.0, 2.0]);
-        let g = Polynomial::new(vec![4.0, -2.0, 6.0, 2.0]);
+        let f = IntPolynomial::from_i64(&[2, 4, -2, 2]);
+        let g = IntPolynomial::from_i64(&[4, -2, 6, 2]);
 
         let solved = ntru_solve(f, g, 4);
         assert!(
@@ -220,83 +223,43 @@ mod tests {
         );
     }
 
-    /// Tests full-scale recursion ($n = 128 \to 64 \to \dots \to 1$) in $\mathbb{Z}[x]/(x^{128} + 1)$
-    /// using deterministically generated Falcon-like short polynomials.
-    ///
-    /// Validates that:
-    /// 1. The NTRU invariant $f \cdot G - g \cdot F \equiv q \pmod{x^{128} + 1}$ holds without
-    ///    floating-point overflow across 7 levels of recursive norm projection.
-    /// 2. All coefficients of `(F, G)` remain integer-valued and properly reduced in norm.
     #[test]
-    fn test_ntru_solve_n128() {
-        let n = 16;
-        let q = (FalconDegree::q as i64) as f64;
-
-        // Simple deterministic Xorshift64 PRNG to generate short Falcon-like coefficients
-        // without external crate dependencies.
-        let mut state: u64 = 0x5EED_FA1C_0128_0001;
-        let mut next_short_coef = || -> f64 {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            // Sum of centered small values approximates a discrete Gaussian with small std dev
-            let a = (state & 0x3) as i64 - 1;         // in {-1, 0, 1, 2}
-            let b = ((state >> 8) & 0x3) as i64 - 2;  // in {-2, -1, 0, 1}
-            let c = ((state >> 16) & 0x1) as i64;     // in {0, 1}
-            (a + b + c) as f64                        // concentrated in [-3, 4]
-        };
-
-        // Try deterministic seeds until a coprime pair (N(f), N(g)) is found
-        let mut solved_pair = None;
-        for _attempt in 0..10000 {
-            let f_coefs: Vec<f64> = (0..n).map(|_| next_short_coef()).collect();
-            let g_coefs: Vec<f64> = (0..n).map(|_| next_short_coef()).collect();
-
-            if let Some(solved) = ntru_solve(
-                Polynomial::new(f_coefs.clone()),
-                Polynomial::new(g_coefs.clone()),
-                n as u32,
-            ) {
-                solved_pair = Some((f_coefs, g_coefs, solved));
-                break;
-            }
+    fn test_ntru_solve_random_n8_to_n64() {
+        for n in [8, 16, 32, 64] {
+            check_random_keys(n, 20);
         }
+    }
 
-        let (f_coefs, g_coefs, solved) =
-            solved_pair.expect("ntru_solve must find a valid solution for n = 128 within 10000 attempts");
+    #[test]
+    fn test_ntru_solve_random_n128() {
+        check_random_keys(128, 5);
+    }
 
-        verify_ntru_equation(
-            &Polynomial::new(f_coefs),
-            &Polynomial::new(g_coefs),
-            &solved,
-            q,
-        );
+    #[test]
+    fn test_ntru_solve_random_n512() {
+        check_random_keys(512, 2);
+    }
 
-        // Verify that all coefficients of F and G are exact integers (no fractional drift)
-        for (i, (&cf, &cg)) in solved
-            .F
-            .coefficients
-            .iter()
-            .zip(solved.G.coefficients.iter())
-            .enumerate()
-        {
-            assert!(
-                (cf - cf.round()).abs() < 1e-6 && (cg - cg.round()).abs() < 1e-6,
-                "Non-integer coefficient at index {}: F[i] = {}, G[i] = {}",
-                i,
-                cf,
-                cg
-            );
-        }
+    #[test]
+    fn test_ntru_solve_random_n1024() {
+        check_random_keys(1024, 1);
+    }
 
-        // Verify that Babai reduction kept the solution norm small
-        let max_f = solved.F.coefficients.iter().map(|c| c.abs()).fold(0.0_f64, f64::max);
-        let max_g = solved.G.coefficients.iter().map(|c| c.abs()).fold(0.0_f64, f64::max);
-        assert!(
-            max_f < 100_000.0 && max_g < 100_000.0,
-            "Coefficients of F or G are too large for n = 128 (max_F = {}, max_G = {})",
-            max_f,
-            max_g
-        );
+    /// Here the quotient is exactly 1/2, so plain rounding alternates between
+    /// (F, G) = (1, 0) and (0, -1) forever.
+    #[test]
+    fn test_reduce_terminates_on_tie() {
+        let one = IntPolynomial::from_i64(&[1]);
+        let (mut F, mut G) = (one.clone(), IntPolynomial::from_i64(&[0]));
+        assert!(reduce(&one, &one, &mut F, &mut G));
+        assert_eq!((F, G), (one, IntPolynomial::from_i64(&[0])));
+    }
+
+    /// The denominator is zero, so no finite quotient exists
+    #[test]
+    fn test_reduce_reports_failure() {
+        let zero = IntPolynomial::from_i64(&[0, 0]);
+        let (mut F, mut G) = (IntPolynomial::from_i64(&[1, 2]), IntPolynomial::from_i64(&[3, 4]));
+        assert!(!reduce(&zero, &zero, &mut F, &mut G));
     }
 }
